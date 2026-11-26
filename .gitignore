@@ -1,0 +1,5 @@
+.agents/
+.codegraph/
+.shared-memory/
+*.swp
+*~

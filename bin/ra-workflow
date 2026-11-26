@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+CYAN='\033[0;36m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+log_step() { printf "\n${CYAN}==> %s${NC}\n" "$1"; }
+log_ok()   { printf "${GREEN}✓ %s${NC}\n" "$1"; }
+log_warn() { printf "${YELLOW}! %s${NC}\n" "$1"; }
+log_err()  { printf "${RED}✗ %s${NC}\n" "$1" >&2; }
+
+require_git_repo() {
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    log_err "Not inside a Git repository. cd into a repo first."
+    exit 1
+  fi
+}
+
+cmd_init() {
+  require_git_repo
+  local repo_root
+  repo_root="$(git rev-parse --show-toplevel)"
+  cd "$repo_root" || exit 1
+
+  log_step "Initializing workspace in $repo_root"
+
+  # 1. Shared .agents/ scratchpad & handoff files
+  mkdir -p "$repo_root/.agents"
+  for f in plan.md scratchpad.md handoff.md; do
+    if [[ ! -f "$repo_root/.agents/$f" ]]; then
+      : > "$repo_root/.agents/$f"
+    fi
+  done
+  log_ok ".agents/ scratchpad ready"
+
+  # 2. kwt (register repo / initialize worktree registry)
+  if command -v kwt >/dev/null 2>&1; then
+    if kwt list --json >/dev/null 2>&1; then
+      log_ok "kwt already registered for this repo"
+    else
+      if kwt init >/dev/null 2>&1 || kwt list >/dev/null 2>&1; then
+        log_ok "kwt initialized"
+      else
+        log_warn "kwt init returned non-zero; check 'kwt doctor' or run 'kwt' interactively once"
+      fi
+    fi
+  else
+    log_warn "kwt not found on PATH"
+  fi
+
+  # 3. codegraph (@colbymchenry/codegraph)
+  if command -v codegraph >/dev/null 2>&1; then
+    if [[ -d "$repo_root/.codegraph" ]]; then
+      codegraph update >/dev/null 2>&1 || codegraph init >/dev/null 2>&1 || true
+      log_ok "codegraph index refreshed (.codegraph/)"
+    else
+      codegraph init >/dev/null 2>&1 && log_ok "codegraph initialized" || log_warn "codegraph init failed; run 'codegraph init' manually"
+    fi
+  else
+    log_warn "codegraph not found on PATH"
+  fi
+
+  # 4. ai-memory (repo/project init if supported)
+  if command -v ai-memory >/dev/null 2>&1; then
+    if ai-memory init >/dev/null 2>&1; then
+      log_ok "ai-memory initialized for repo"
+    elif ai-memory status >/dev/null 2>&1; then
+      log_ok "ai-memory daemon/store active"
+    else
+      log_warn "ai-memory init skipped or unavailable; run 'ai-memory setup' if not yet configured"
+    fi
+  else
+    log_warn "ai-memory not found on PATH"
+  fi
+}
+
+cmd_sync() {
+  log_step "Syncing skills, hooks, and memory"
+
+  if command -v skillshare >/dev/null 2>&1; then
+    skillshare sync --all && log_ok "skillshare synced across targets" || log_warn "skillshare sync returned non-zero"
+  else
+    log_warn "skillshare not found on PATH"
+  fi
+
+  if command -v ai-memory >/dev/null 2>&1; then
+    if ai-memory sync >/dev/null 2>&1; then
+      log_ok "ai-memory synced"
+    elif ai-memory status >/dev/null 2>&1; then
+      log_ok "ai-memory daemon active (no separate sync subcommand needed)"
+    fi
+  fi
+
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && command -v codegraph >/dev/null 2>&1; then
+    codegraph update >/dev/null 2>&1 && log_ok "codegraph updated for current repo" || true
+  fi
+}
+
+cmd_push_skills() {
+  log_step "Pushing skillshare config to private GitHub repo"
+  if ! command -v skillshare >/dev/null 2>&1; then
+    log_err "skillshare not found on PATH"
+    exit 1
+  fi
+  skillshare sync --all
+  skillshare push -m "${1:-Sync skills and agent configs}"
+  log_ok "skillshare pushed"
+}
+
+cmd_status() {
+  log_step "Workflow health check"
+  for bin in kwt codegraph ai-memory skillshare rtk rg; do
+    if command -v "$bin" >/dev/null 2>&1; then
+      printf "  ${GREEN}%-12s${NC} present (%s)\n" "$bin" "$(command -v "$bin")"
+    else
+      printf "  ${YELLOW}%-12s${NC} missing\n" "$bin"
+    fi
+  done
+
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local root
+    root="$(git rev-parse --show-toplevel)"
+    printf "\nRepo: %s\n" "$root"
+    [[ -d "$root/.agents" ]]    && log_ok ".agents/ exists"    || log_warn ".agents/ missing"
+    [[ -d "$root/.codegraph" ]] && log_ok ".codegraph/ exists" || log_warn ".codegraph/ missing"
+    if command -v kwt >/dev/null 2>&1; then
+      kwt list 2>/dev/null || true
+    fi
+  fi
+}
+
+usage() {
+  cat << 'USAGE'
+Usage: ra-workflow <command> [args]
+
+Commands:
+  init              Initialize kwt, codegraph, ai-memory, and .agents/ in current Git repo
+  sync              Sync skillshare targets, memory, and current repo codegraph index
+  push-skills [msg] Sync and push ~/.config/skillshare/skills to remote repo
+  status            Check installed tools and current repository setup
+USAGE
+}
+
+case "${1:-}" in
+  init)        shift; cmd_init "$@" ;;
+  sync)        shift; cmd_sync "$@" ;;
+  push-skills) shift; cmd_push_skills "$@" ;;
+  status)      shift; cmd_status "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *)           log_err "Unknown command: $1"; usage; exit 1 ;;
+esac
